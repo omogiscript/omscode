@@ -1,0 +1,9 @@
+{
+  "name": "omscode",
+  "version": "0.1.0",
+  "edition": "1",
+  "main": "src/main.oms",
+  "dependencies": {
+    "textkit_oms": { "url": "https://github.com/omogiscript/textkit-oms/archive/refs/tags/v0.1.1.tar.gz", "integrity": "sha256-132a8e80e5b9691cd80cd8f0d31ef179e23990cb996bfea31fca2f99916661cc", "package": "textkit-oms" }
+  }
+}

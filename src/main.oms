@@ -1,0 +1,690 @@
+// omscode v1: OmogiScript editor with a custom title bar, selection, clipboard, undo/redo, find and a built-in terminal.
+// Run: os src/main.oms [file.oms]
+// Keys: Ctrl+S save, Ctrl+Z / Ctrl+Y undo / redo, Ctrl+C / X / V, Ctrl+A, Ctrl+F find, F3 find next,
+//       Ctrl+Left / Right by word, Shift extends the selection, Ctrl+` toggles the terminal, Esc returns to the editor.
+module C = import "standard/1/Canvas.oms";
+module TK = import "textkit_oms";
+module Str = import "standard/1/String.oms";
+module P = import "standard/1/Process.oms";
+module IO = import "standard/1/IO.oms";
+module CMem = import "standard/1/c/mem.oms";
+
+let CW: int = 8;
+let LH: int = 16;
+let TEXT_X: int = 56;
+let STATUS_H: int = 20;
+let TITLE_H: int = 32;
+let BTN_W: int = 46;
+let GRIP: int = 16;
+let TERM_ROWS: int = 10;     // terminal text rows: TERM_ROWS - 1 of output and one input row
+let TERM_HDR: int = 20;
+
+let COL_BG: u32 = 0x111118FF;
+let COL_BAR: u32 = 0x181824FF;
+let COL_TITLE: u32 = 0x14141DFF;
+let COL_HOVER: u32 = 0x2A2A3CFF;
+let COL_CLOSE: u32 = 0xC42B3AFF;
+let COL_BORDER: u32 = 0x2A2A3CFF;
+let COL_TERM: u32 = 0x0D0D13FF;
+let COL_CURLINE: u32 = 0x1B1B27FF;
+let COL_SEL: u32 = 0x2E3F8AFF;
+let COL_TEXT: u32 = 0xE8E8F0FF;
+let COL_DIM: u32 = 0x9A9AB0FF;
+let COL_ACCENT: u32 = 0x5B7CFAFF;
+let COL_KW: u32 = 0xC792EAFF;
+let COL_TYPE: u32 = 0x7FD4FFFF;
+let COL_NUM: u32 = 0xF7B267FF;
+let COL_STR: u32 = 0x9BE28BFF;
+let COL_CMT: u32 = 0x6B6F85FF;
+
+// ---- Pen2D wrappers: the ONLY place pen signatures are assumed (checked against --doc-show) ----
+function drawText(pen: C.Pen2D*, x: int, y: int, s: char*, c: u32) => void { pen.text(x as float, y as float, s, c); }
+function fillR(pen: C.Pen2D*, x: int, y: int, w: int, h: int, c: u32) => void { pen.fillRect(x as float, y as float, w as float, h as float, c); }
+function strokeR(pen: C.Pen2D*, x: int, y: int, w: int, h: int, c: u32) => void { pen.rect(x as float, y as float, w as float, h as float, 1 as float, c); }
+function lineR(pen: C.Pen2D*, x1: int, y1: int, x2: int, y2: int, c: u32) => void { pen.line(x1 as float, y1 as float, x2 as float, y2 as float, 1 as float, c); }
+function clipOn(pen: C.Pen2D*, x: int, y: int, w: int, h: int) => void { pen.pushClip(x, y, w, h); }
+function clipOff(pen: C.Pen2D*) => void { pen.popClip(); }
+
+struct App {
+    e: TK.Editor;           // document, cursor, selection, undo, search, file (textkit)
+    term: TK.Term;
+    top: int = 0;           // first visible line
+    left: int = 0;          // first visible display column
+    focus: int = 0;         // 0 editor, 1 terminal
+    termOpen: bool = false;
+    mx: int = 0;            // mouse, window coordinates
+    my: int = 0;
+    dragging: bool = false;
+    dragX: int = 0;
+    dragY: int = 0;
+    resizing: bool = false;
+    selecting: bool = false;
+    quit: bool = false;
+    child: P.Child;         // running shell command (output goes to a temp file that is tailed each frame)
+    running: bool = false;
+    outPath: char* = nullptr;
+    printed: int = 0;       // bytes of the output file already shown
+    obuf: u8* = nullptr;
+    pbuf: char[512];        // the unfinished output line
+    plen: int = 0;
+}
+
+function putStr(buf: char*, pos: int, s: char*) => int {
+    let i: int = 0;
+    while (s[i] != 0) { buf[pos] = s[i]; pos = pos + 1; i = i + 1; }
+    return pos;
+}
+
+function putNum(buf: char*, pos: int, v: int) => int {
+    let tmp: char[12];
+    let n: int = 0;
+    if (v <= 0) { tmp[0] = 48; n = 1; }
+    else {
+        while (v > 0) { tmp[n] = (48 + v % 10) as char; v = v / 10; n = n + 1; }
+    }
+    let k: int = n - 1;
+    while (k >= 0) { buf[pos] = tmp[k]; pos = pos + 1; k = k - 1; }
+    return pos;
+}
+
+function termPx(ed: App*) => int {
+    if (ed.termOpen) { return TERM_HDR + TERM_ROWS * LH + 6; }
+    return 0;
+}
+
+// ---- clipboard (the text logic is TK.Editor; only the window clipboard calls live here) ----
+
+function edCopy(ed: App*, win: C.Win*) => void {
+    let t: char* = ed.e.selectedText();
+    if (t != nullptr) { win.setClipboard(t); TK.freeStr(t); }
+}
+
+function edCut(ed: App*, win: C.Win*) => void {
+    let t: char* = ed.e.cutText();
+    if (t != nullptr) { win.setClipboard(t); TK.freeStr(t); }
+}
+
+function edPaste(ed: App*, win: C.Win*) => void {
+    ed.e.paste(win.clipboardText());
+}
+
+
+// ---- terminal commands ----
+
+// ---- shell commands: run as a child process, output redirected to a temp file and tailed every frame ----
+
+// Reads the whole output file into ed.obuf; returns its size (0 when it does not exist yet).
+function loadOut(ed: App*) => int {
+    if (ed.obuf != nullptr) { CMem.free(ed.obuf as void*); ed.obuf = nullptr; }
+    let f: IO.File;
+    if (!f.open(ed.outPath, IO.MODE_READ)) { return 0; }
+    let size: int = f.size() as int;
+    let buf: u8* = CMem.malloc((size + 1) as u64) as u8*;
+    if (buf == nullptr) { f.close(); return 0; }
+    let got: u64 = 0;
+    if (size > 0) { got = f.readBytes(buf as void*, size as u64); }
+    f.close();
+    ed.obuf = buf;
+    return got as int;
+}
+
+// Show the new output bytes, one complete line at a time.
+function pumpOut(ed: App*, flush: bool) => void {
+    let n: int = loadOut(ed);
+    let i: int = ed.printed;
+    while (i < n) {
+        let c: int = ed.obuf[i] as int;
+        if (c == 10) {
+            ed.pbuf[ed.plen] = 0;
+            ed.term.puts(ed.pbuf);
+            ed.plen = 0;
+        } else if (c != 13 && ed.plen < 510) {
+            ed.pbuf[ed.plen] = c as char;
+            ed.plen = ed.plen + 1;
+        }
+        i = i + 1;
+    }
+    if (n > ed.printed) { ed.printed = n; }
+    if (flush && ed.plen > 0) {
+        ed.pbuf[ed.plen] = 0;
+        ed.term.puts(ed.pbuf);
+        ed.plen = 0;
+    }
+}
+
+// Call once per frame.
+function pumpShell(ed: App*) => void {
+    if (!ed.running) { return; }
+    let code: int = 0;
+    let done: bool = ed.child.waitMs(0 as u32, &code);
+    pumpOut(ed, done);
+    if (done) {
+        ed.child.close();
+        ed.running = false;
+        if (code != 0) {
+            let msg: Str.String = Str.String("exit code ");
+            msg.appendInt(code as i64);
+            ed.term.puts(msg.cstr());
+            msg.free();
+        }
+    }
+}
+
+function killShell(ed: App*) => void {
+    if (!ed.running) { return; }
+    ed.child.kill();
+    ed.child.close();
+    ed.running = false;
+    pumpOut(ed, true);
+    ed.term.puts("cancelled");
+}
+
+// Start a shell command without blocking the UI.
+function runShell(ed: App*, cmd: char*) => void {
+    if (ed.running) { ed.term.puts("busy: a command is running (Ctrl+C cancels)"); return; }
+    if (ed.outPath == nullptr) {
+        let t: char* = P.getEnv("TEMP");
+        let pth: Str.String = Str.String("");
+        if (t != nullptr && t[0] != 0) { pth.append(t); } else { pth.append("."); }
+        pth.append("/omscode_out.txt");
+        ed.outPath = TK.strDup(pth.cstr());
+        pth.free();
+    }
+    let line: Str.String = Str.String("cmd /c (");
+    line.append(cmd);
+    line.append(") > ");
+    line.appendChar(34 as char);
+    line.append(ed.outPath);
+    line.appendChar(34 as char);
+    line.append(" 2>&1");
+    ed.printed = 0;
+    ed.plen = 0;
+    let ok: bool = P.spawn(line.cstr(), P.SPAWN_NO_WINDOW, &ed.child);
+    line.free();
+    if (!ok) { ed.term.puts("could not start the command"); return; }
+    ed.running = true;
+}
+
+function showCwd(ed: App*) => void {
+    let d: Str.String = Str.String("");
+    if (P.cwd(&d)) { ed.term.puts(d.cstr()); } else { ed.term.puts("cwd unavailable"); }
+    d.free();
+}
+
+function runCommand(ed: App*, win: C.Win*, cmd: char*) => void {
+    if (cmd[0] == 0) { return; }
+    let args: char* = TK.cmdArgs(cmd);
+    if (TK.cmdIs(cmd, "help")) {
+        ed.term.puts("commands: help, clear, echo <text>, open <file>, save [file], new,");
+        ed.term.puts("          goto <line>, find <text>, undo, redo, exit,");
+        ed.term.puts("          cd [dir], pwd, run (executes the open file), or any shell command");
+        ed.term.puts("keys: Ctrl+S save, Ctrl+Z/Y undo/redo, Ctrl+C/X/V clipboard, Ctrl+A select all,");
+        ed.term.puts("      Ctrl+F find, F3 find next, Ctrl+Backtick terminal, Esc back to the editor");
+    } else if (TK.cmdIs(cmd, "clear")) {
+        ed.term.clear();
+    } else if (TK.cmdIs(cmd, "echo")) {
+        ed.term.puts(args);
+    } else if (TK.cmdIs(cmd, "open")) {
+        if (args[0] == 0) { ed.term.puts("usage: open <file>"); }
+        else if (ed.e.openFile(args)) { ed.term.puts("opened"); ed.focus = 0; }
+        else { ed.term.puts("cannot open that file"); }
+    } else if (TK.cmdIs(cmd, "save")) {
+        if (args[0] != 0) { ed.e.setPath(args); }
+        if (ed.e.path == nullptr) { ed.term.puts("no file name: use save <file>"); }
+        else if (ed.e.saveFile(nullptr)) { ed.term.puts("saved"); }
+        else { ed.term.puts("save failed"); }
+    } else if (TK.cmdIs(cmd, "new")) {
+        ed.e.reset();
+        ed.top = 0; ed.left = 0;
+        ed.focus = 0;
+    } else if (TK.cmdIs(cmd, "goto")) {
+        let n: int = TK.parseInt(args);
+        if (n < 1) { n = 1; }
+        if (n > ed.e.doc.lineCount()) { n = ed.e.doc.lineCount(); }
+        ed.e.goToLine(n);
+        ed.focus = 0;
+    } else if (TK.cmdIs(cmd, "find")) {
+        if (args[0] != 0) { ed.e.setNeedle(args); }
+        if (ed.e.findNext()) { ed.focus = 0; } else { ed.term.puts("not found"); }
+    } else if (TK.cmdIs(cmd, "undo")) {
+        ed.e.undo();
+    } else if (TK.cmdIs(cmd, "redo")) {
+        ed.e.redo();
+    } else if (TK.cmdIs(cmd, "exit") || TK.cmdIs(cmd, "quit")) {
+        ed.quit = true;
+    } else if (TK.cmdIs(cmd, "cd")) {
+        if (args[0] == 0) { showCwd(ed); }
+        else if (P.chdir(args)) { showCwd(ed); }
+        else { ed.term.puts("cannot change directory"); }
+    } else if (TK.cmdIs(cmd, "pwd")) {
+        showCwd(ed);
+    } else if (TK.cmdIs(cmd, "run")) {
+        if (ed.e.path == nullptr) { ed.term.puts("no file: save first"); }
+        else {
+            if (ed.e.dirty) { ed.e.saveFile(nullptr); }
+            let c: Str.String = Str.String("Osengine.exe --execute ");
+            c.append(ed.e.path);
+            runShell(ed, c.cstr());
+            c.free();
+        }
+    } else {
+        runShell(ed, cmd);
+    }
+}
+
+// ---- input ----
+
+function termKeys(ed: App*, win: C.Win*) => void {
+    let ctrl: bool = win.ctrlDown();
+    if (!ctrl) {
+        let t: char* = win.typedText();
+        if (t != nullptr) {
+            let i: int = 0;
+            while (t[i] != 0) {
+                let c: int = t[i] as int;
+                if (c >= 32 && c < 127) { ed.term.typeChar(c); }
+                i = i + 1;
+            }
+        }
+    } else if (win.keyPressed(86)) {
+        let p: char* = win.clipboardText();
+        if (p != nullptr) {
+            let i: int = 0;
+            while (p[i] != 0) {
+                let c: int = p[i] as int;
+                if (c >= 32 && c < 127) { ed.term.typeChar(c); }
+                i = i + 1;
+            }
+        }
+    }
+    if (ctrl && win.keyPressed(67)) { killShell(ed); }
+    if (win.keyRepeat(259)) { ed.term.backspace(); }
+    if (win.keyRepeat(265)) { ed.term.recall(); }
+    if (win.keyPressed(257)) {
+        let cmd: char* = ed.term.takeCommand();
+        ed.term.commit();
+        if (cmd != nullptr) {
+            runCommand(ed, win, cmd);
+            TK.freeStr(cmd);
+        }
+    }
+}
+
+function editorKeys(ed: App*, win: C.Win*, rows: int) => void {
+    let ctrl: bool = win.ctrlDown();
+    let shift: bool = win.shiftDown();
+    if (ctrl) {
+        if (win.keyPressed(83)) {
+            if (ed.e.path == nullptr) {
+                ed.termOpen = true;
+                ed.focus = 1;
+                ed.term.puts("no file name: use save <file>");
+            } else { ed.e.saveFile(nullptr); }
+        }
+        if (win.keyPressed(67)) { edCopy(ed, win); }
+        if (win.keyPressed(88)) { edCut(ed, win); }
+        if (win.keyPressed(86)) { edPaste(ed, win); }
+        if (win.keyPressed(65)) { ed.e.selectAll(); }
+        if (win.keyPressed(90)) { if (shift) { ed.e.redo(); } else { ed.e.undo(); } }
+        if (win.keyPressed(89)) { ed.e.redo(); }
+    } else {
+        let t: char* = win.typedText();
+        if (t != nullptr) {
+            let i: int = 0;
+            while (t[i] != 0) {
+                let c: int = t[i] as int;
+                if (c >= 32 && c < 127) { ed.e.typeByte(c); }
+                i = i + 1;
+            }
+        }
+    }
+    if (win.keyRepeat(257)) { ed.e.newline(); }
+    if (win.keyRepeat(259)) { ed.e.backspace(); }
+    if (win.keyRepeat(261)) { ed.e.del(); }
+    if (win.keyRepeat(258)) { ed.e.tab(); }
+    if (win.keyRepeat(263)) { ed.e.moveCursor(1, shift, ctrl, rows); }
+    if (win.keyRepeat(262)) { ed.e.moveCursor(2, shift, ctrl, rows); }
+    if (win.keyRepeat(265)) { ed.e.moveCursor(3, shift, ctrl, rows); }
+    if (win.keyRepeat(264)) { ed.e.moveCursor(4, shift, ctrl, rows); }
+    if (win.keyRepeat(266)) { ed.e.moveCursor(5, shift, ctrl, rows); }
+    if (win.keyRepeat(267)) { ed.e.moveCursor(6, shift, ctrl, rows); }
+    if (win.keyPressed(268)) { ed.e.moveCursor(7, shift, ctrl, rows); }
+    if (win.keyPressed(269)) { ed.e.moveCursor(8, shift, ctrl, rows); }
+}
+
+// Window controls: minimize / maximize / close buttons, dragging by the title bar, resizing by the corner.
+function edChrome(ed: App*, win: C.Win*, cx: int, cy: int) => void {
+    let W: int = win.width();
+    let H: int = win.height();
+    let inTitle: bool = ed.my >= 0 && ed.my < TITLE_H && ed.mx >= 0 && ed.mx < W;
+    if (win.mousePressed()) {
+        if (inTitle && ed.mx >= W - BTN_W) {
+            ed.quit = true;
+        } else if (inTitle && ed.mx >= W - BTN_W * 2) {
+            if (win.isMaximized()) { win.restore(); } else { win.maximize(); }
+        } else if (inTitle && ed.mx >= W - BTN_W * 3) {
+            win.minimize();
+        } else if (inTitle) {
+            if (win.doubleClicked()) {
+                if (win.isMaximized()) { win.restore(); } else { win.maximize(); }
+            } else if (!win.isMaximized()) {
+                ed.dragging = true;
+                ed.dragX = ed.mx;
+                ed.dragY = ed.my;
+            }
+        } else if (!win.isMaximized() && ed.mx >= W - GRIP && ed.my >= H - GRIP) {
+            ed.resizing = true;
+        }
+    }
+    if (ed.dragging) {
+        if (win.mouseDown()) { win.setPos(win.posX() + ed.mx - ed.dragX, win.posY() + ed.my - ed.dragY); } else { ed.dragging = false; }
+    }
+    if (ed.resizing) {
+        if (win.mouseDown()) {
+            let nw: int = ed.mx + 6;
+            let nh: int = ed.my + 6;
+            if (nw < 480) { nw = 480; }
+            if (nh < 320) { nh = 320; }
+            win.setSize(nw, nh);
+        } else { ed.resizing = false; }
+    }
+}
+
+// Put the cursor at a window position inside the text area.
+function edPlaceCursor(ed: App*, px: int, py: int, extend: bool) => void {
+    let li: int = ed.top + (py - TITLE_H) / LH;
+    if (li < 0) { li = 0; }
+    if (li > ed.e.doc.lineCount() - 1) { li = ed.e.doc.lineCount() - 1; }
+    let dc: int = (px - TEXT_X + CW / 2) / CW + ed.left;
+    if (dc < 0) { dc = 0; }
+    ed.e.setCursor(li, TK.byteOfDisplayCol(ed.e.doc.data(li), ed.e.doc.lineLen(li), dc), extend);
+}
+
+function edUpdate(ed: App*, win: C.Win*, rows: int, cols: int, tp: int) => void {
+    let cx: int = 0;
+    let cy: int = 0;
+    win.cursorScreen(&cx, &cy);
+    // cursorScreen reports window-local coordinates here (measured: x matched win.mx)
+    ed.mx = cx;
+    ed.my = cy;
+    edChrome(ed, win, cx, cy);
+
+    let H: int = win.height();
+    let termY: int = H - STATUS_H - tp;
+    let ctrl: bool = win.ctrlDown();
+
+    // shortcuts that work from either pane
+    if (ctrl && win.keyPressed(96)) {
+        if (ed.termOpen) { ed.termOpen = false; ed.focus = 0; } else { ed.termOpen = true; ed.focus = 1; }
+    }
+    if (ctrl && win.keyPressed(70)) {
+        ed.termOpen = true;
+        ed.focus = 1;
+        ed.term.setInput("find ");
+    }
+    if (win.keyPressed(292)) {
+        if (!ed.e.findNext()) { ed.termOpen = true; ed.term.puts("not found (set the text with: find <text>)"); }
+    }
+    if (win.keyPressed(256)) {
+        if (ed.focus == 1) { ed.focus = 0; } else { ed.e.sel = false; }
+    }
+
+    // mouse in the panes
+    if (!ed.dragging && !ed.resizing) {
+        if (win.mousePressed()) {
+            if (ed.my >= TITLE_H && ed.my < TITLE_H + rows * LH) {
+                ed.focus = 0;
+                edPlaceCursor(ed, ed.mx, ed.my, false);
+                ed.e.startSel();
+                ed.selecting = true;
+            } else if (ed.termOpen && ed.my >= termY && ed.my < termY + tp) {
+                ed.focus = 1;
+            }
+        }
+        if (ed.selecting) {
+            if (win.mouseDown()) { edPlaceCursor(ed, ed.mx, ed.my, true); } else { ed.selecting = false; }
+        }
+    }
+
+    if (ed.focus == 1 && ed.termOpen) { termKeys(ed, win); } else { editorKeys(ed, win, rows); }
+
+    let wy = win.wheelY();
+    let overTerm: bool = ed.termOpen && ed.my >= termY && ed.my < termY + tp;
+    if (overTerm) {
+        if (wy > 0) { ed.term.scroll = ed.term.scroll + 3; }
+        if (wy < 0) { ed.term.scroll = ed.term.scroll - 3; }
+    } else {
+        if (wy > 0) { ed.top = ed.top - 3; ed.e.follow = false; }
+        if (wy < 0) { ed.top = ed.top + 3; ed.e.follow = false; }
+    }
+
+    if (ed.e.follow) {
+        if (ed.e.line < ed.top) { ed.top = ed.e.line; }
+        if (ed.e.line >= ed.top + rows) { ed.top = ed.e.line - rows + 1; }
+        let dc: int = TK.displayCol(ed.e.doc.data(ed.e.line), ed.e.col);
+        if (dc < ed.left) { ed.left = dc; }
+        if (dc >= ed.left + cols) { ed.left = dc - cols + 1; }
+    }
+    if (ed.top > ed.e.doc.lineCount() - 1) { ed.top = ed.e.doc.lineCount() - 1; }
+    if (ed.top < 0) { ed.top = 0; }
+}
+
+// ---- drawing ----
+
+// Draw bytes [s, e) as ASCII (non-ASCII folded to '?'); returns columns drawn.
+function drawSeg(pen: C.Pen2D*, x: int, y: int, text: u8*, s: int, e: int, color: u32) => int {
+    let b: char[1024];
+    let n: int = 0;
+    let i: int = s;
+    while (i < e && n < 1023) {
+        let c: int = text[i] as int;
+        if (!TK.isCont(c)) {
+            if (c == 9) { b[n] = 32; }
+            else if (c >= 32 && c < 127) { b[n] = c as char; }
+            else { b[n] = 63; }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    b[n] = 0;
+    drawText(pen, x, y, b, color);
+    return n;
+}
+
+function kindColor(k: int) => u32 {
+    if (k == 1) { return COL_KW; }
+    if (k == 2) { return COL_TYPE; }
+    if (k == 3) { return COL_NUM; }
+    if (k == 4) { return COL_STR; }
+    if (k == 5) { return COL_CMT; }
+    return COL_TEXT;
+}
+
+function drawTitle(ed: App*, win: C.Win*, pen: C.Pen2D*) => void {
+    let W: int = win.width();
+    fillR(pen, 0, 0, W, TITLE_H, COL_TITLE);
+    fillR(pen, 12, 11, 10, 10, COL_ACCENT);
+
+    let tb: char[512];
+    let p: int = putStr(tb, 0, "omscode");
+    if (ed.e.path != nullptr) { p = putStr(tb, p, "  -  "); p = putStr(tb, p, ed.e.path); }
+    if (ed.e.dirty) { p = putStr(tb, p, " *"); }
+    tb[p] = 0;
+    drawText(pen, 32, 8, tb, COL_DIM);
+
+    let inTitle: bool = ed.my >= 0 && ed.my < TITLE_H;
+    let closeX: int = W - BTN_W;
+    let maxX: int = W - BTN_W * 2;
+    let minX: int = W - BTN_W * 3;
+    if (inTitle && ed.mx >= closeX) { fillR(pen, closeX, 0, BTN_W, TITLE_H, COL_CLOSE); }
+    else if (inTitle && ed.mx >= maxX) { fillR(pen, maxX, 0, BTN_W, TITLE_H, COL_HOVER); }
+    else if (inTitle && ed.mx >= minX) { fillR(pen, minX, 0, BTN_W, TITLE_H, COL_HOVER); }
+
+    // minimize
+    fillR(pen, minX + 18, 16, 10, 1, COL_TEXT);
+    // maximize / restore
+    if (win.isMaximized()) {
+        strokeR(pen, maxX + 17, 12, 8, 8, COL_TEXT);
+        strokeR(pen, maxX + 20, 9, 8, 8, COL_TEXT);
+    } else {
+        strokeR(pen, maxX + 18, 10, 10, 10, COL_TEXT);
+    }
+    // close
+    lineR(pen, closeX + 17, 10, closeX + 28, 21, COL_TEXT);
+    lineR(pen, closeX + 28, 10, closeX + 17, 21, COL_TEXT);
+
+    fillR(pen, 0, TITLE_H - 1, W, 1, COL_BORDER);
+}
+
+function drawTerm(ed: App*, win: C.Win*, pen: C.Pen2D*, y0: int) => void {
+    let W: int = win.width();
+    let outRows: int = TERM_ROWS - 1;
+    fillR(pen, 0, y0, W, TERM_HDR + TERM_ROWS * LH + 6, COL_TERM);
+    fillR(pen, 0, y0, W, TERM_HDR, COL_BAR);
+    if (ed.focus == 1) { fillR(pen, 0, y0, 3, TERM_HDR, COL_ACCENT); }
+    drawText(pen, 12, y0 + 2, "TERMINAL", COL_DIM);
+
+    let n: int = ed.term.lineCount();
+    let maxScroll: int = n - outRows;
+    if (maxScroll < 0) { maxScroll = 0; }
+    if (ed.term.scroll > maxScroll) { ed.term.scroll = maxScroll; }
+    if (ed.term.scroll < 0) { ed.term.scroll = 0; }
+    let first: int = n - outRows - ed.term.scroll;
+    if (first < 0) { first = 0; }
+    let r: int = 0;
+    while (r < outRows) {
+        let li: int = first + r;
+        if (li >= n) { break; }
+        let y: int = y0 + TERM_HDR + 2 + r * LH;
+        drawSeg(pen, 12, y, ed.term.out.data(li), 0, ed.term.out.lineLen(li), COL_TEXT);
+        r = r + 1;
+    }
+
+    let yIn: int = y0 + TERM_HDR + 2 + outRows * LH;
+    drawText(pen, 12, yIn, ">", COL_ACCENT);
+    drawText(pen, 12 + 2 * CW, yIn, ed.term.text(), COL_TEXT);
+    if (ed.focus == 1) {
+        fillR(pen, 12 + (2 + ed.term.inputLen()) * CW, yIn, 2, LH, COL_ACCENT);
+    }
+}
+
+function edDraw(ed: App*, win: C.Win*, pen: C.Pen2D*, hl: TK.Highlighter*, rows: int, tp: int) => void {
+    let W: int = win.width();
+    let H: int = win.height();
+    fillR(pen, 0, 0, W, H, COL_BG);
+    TK.ensureStates(&ed.e.doc, hl, ed.top);
+
+    let hs: bool = ed.e.hasSel();
+    let sl: int = 0;
+    let sc: int = 0;
+    let el: int = 0;
+    let ec: int = 0;
+    if (hs) { ed.e.selRange(&sl, &sc, &el, &ec); }
+
+    let toks: TK.Token[256];
+    let nb: char[16];
+    let r: int = 0;
+    while (r < rows) {
+        let li: int = ed.top + r;
+        if (li >= ed.e.doc.lineCount()) { break; }
+        let y: int = TITLE_H + r * LH;
+        if (li == ed.e.line && !hs) { fillR(pen, TEXT_X - 4, y, W, LH, COL_CURLINE); }
+        let np: int = putNum(nb, 0, li + 1);
+        nb[np] = 0;
+        drawText(pen, TEXT_X - 12 - np * CW, y, nb, COL_DIM);
+        let cnt: int = TK.lexDocLine(&ed.e.doc, hl, li, toks, 256);
+        let txt: u8* = ed.e.doc.data(li);
+        let len: int = ed.e.doc.lineLen(li);
+        clipOn(pen, TEXT_X, y, W - TEXT_X, LH);
+        if (hs && li >= sl && li <= el) {
+            let ss: int = 0;
+            let se: int = len;
+            if (li == sl) { ss = sc; }
+            if (li == el) { se = ec; }
+            let d0: int = TK.displayCol(txt, ss);
+            let d1: int = TK.displayCol(txt, se);
+            if (li < el) { d1 = d1 + 1; }
+            if (d1 > d0) { fillR(pen, TEXT_X + (d0 - ed.left) * CW, y, (d1 - d0) * CW, LH, COL_SEL); }
+        }
+        let x: int = TEXT_X - ed.left * CW;
+        let pos: int = 0;
+        let k: int = 0;
+        while (k < cnt) {
+            let t: TK.Token* = &toks[k];
+            if (t.start > pos) { x = x + drawSeg(pen, x, y, txt, pos, t.start, COL_TEXT) * CW; }
+            x = x + drawSeg(pen, x, y, txt, t.start, t.start + t.len, kindColor(t.kind)) * CW;
+            pos = t.start + t.len;
+            k = k + 1;
+        }
+        if (pos < len) { drawSeg(pen, x, y, txt, pos, len, COL_TEXT); }
+        clipOff(pen);
+        r = r + 1;
+    }
+    // cursor
+    if (ed.focus == 0 && ed.e.line >= ed.top && ed.e.line < ed.top + rows) {
+        let dc: int = TK.displayCol(ed.e.doc.data(ed.e.line), ed.e.col);
+        fillR(pen, TEXT_X + (dc - ed.left) * CW, TITLE_H + (ed.e.line - ed.top) * LH, 2, LH, COL_ACCENT);
+    }
+
+    if (ed.termOpen) { drawTerm(ed, win, pen, H - STATUS_H - tp); }
+
+    // status bar
+    fillR(pen, 0, H - STATUS_H, W, STATUS_H, COL_BAR);
+    let sb: char[512];
+    let p: int = 0;
+    if (ed.e.path != nullptr) { p = putStr(sb, p, ed.e.path); } else { p = putStr(sb, p, "[no file]"); }
+    if (ed.e.dirty) { p = putStr(sb, p, " *"); }
+    p = putStr(sb, p, "   Ln ");
+    p = putNum(sb, p, ed.e.line + 1);
+    p = putStr(sb, p, ", Col ");
+    p = putNum(sb, p, TK.displayCol(ed.e.doc.data(ed.e.line), ed.e.col) + 1);
+    if (ed.running) { p = putStr(sb, p, "   running (Ctrl+C cancels)"); } else { p = putStr(sb, p, "   Ctrl+Backtick: terminal"); }
+    sb[p] = 0;
+    drawText(pen, 8, H - STATUS_H + 2, sb, COL_DIM);
+
+    drawTitle(ed, win, pen);
+
+    // window border and resize grip
+    fillR(pen, 0, 0, 1, H, COL_BORDER);
+    fillR(pen, W - 1, 0, 1, H, COL_BORDER);
+    fillR(pen, 0, H - 1, W, 1, COL_BORDER);
+    lineR(pen, W - 5, H - 12, W - 12, H - 5, COL_DIM);
+    lineR(pen, W - 5, H - 8, W - 8, H - 5, COL_DIM);
+}
+
+function main(argc: int, argv: char**) => int {
+    let app: C.Canvas;
+    if (!app.init()) { return 2; }
+    let win: C.Win* = app.createWindow("omscode", 1100, 720);
+    if (win == nullptr) { return 2; }
+    win.setDecorated(false);
+    let pen: C.Pen2D* = win.context2d();
+
+    let ed: App;
+    ed.e.init();
+    ed.term.init();
+    ed.term.puts("omscode terminal. Type help for commands.");
+    if (argc > 1) {
+        if (!ed.e.openFile(argv[1])) {
+            ed.term.puts("could not open the file given on the command line");
+            ed.termOpen = true;
+        }
+    }
+    let lx: TK.OmsLexer;
+
+    while (app.frame()) {
+        if (ed.quit) { break; }
+        if (win.isOpen) {
+            let tp: int = termPx(&ed);
+            let rows: int = (win.height() - TITLE_H - STATUS_H - tp) / LH;
+            if (rows < 1) { rows = 1; }
+            let cols: int = (win.width() - TEXT_X) / CW;
+            pumpShell(&ed);
+            edUpdate(&ed, win, rows, cols, tp);
+            edDraw(&ed, win, pen, &lx, rows, tp);
+        }
+        app.present();
+    }
+    app.quit();
+    return 0;
+}
