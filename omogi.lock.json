@@ -1,9 +1,9 @@
 {
   "lockVersion": 1,
   "packages": {
-    "textkit-oms@0.1.1": {
-      "source": "url+https://github.com/omogiscript/textkit-oms/archive/refs/tags/v0.1.1.tar.gz",
-      "integrity": "sha256-132a8e80e5b9691cd80cd8f0d31ef179e23990cb996bfea31fca2f99916661cc",
+    "textkit-oms@0.1.2": {
+      "source": "url+https://github.com/omogiscript/textkit-oms/archive/refs/tags/v0.1.2.tar.gz",
+      "integrity": "sha256-f054f3f34cf4ced0ab0ab36f7ac71fa18dad43fc90505b9c70eabd5c20b6d98c",
       "dependencies": []
     }
   }
